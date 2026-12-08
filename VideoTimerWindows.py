@@ -101,6 +101,8 @@ def parse_time(value):
     text = str(value).strip()
     if not text:
         return 0.0
+    if text.startswith('-'):
+        return -parse_time(text[1:])
     try:
         return float(text)
     except ValueError:
@@ -127,6 +129,15 @@ def format_time(seconds):
     if hours:
         return f'{hours:02d}:{minutes:02d}:{secs:06.3f}'
     return f'{minutes:02d}:{secs:06.3f}'
+
+
+def format_experiment_time(seconds):
+    milliseconds = int(round(abs(float(seconds)) * 1000))
+    hours, remainder = divmod(milliseconds, 3600000)
+    minutes, remainder = divmod(remainder, 60000)
+    secs, millis = divmod(remainder, 1000)
+    sign = '-' if seconds < 0 and milliseconds else ''
+    return f'{sign}{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}'
 
 
 def frame_to_qimage(frame):
@@ -249,6 +260,7 @@ class TimelineWidget(QWidget):
         self.events = []
         self.total_duration = 1.0
         self.current_time = 0.0
+        self.experiment_start = 0.0
         self.phase_colors = {'Default Phase': QColor('#ffffff')}
         self.setMinimumHeight(44)
         self.setMaximumHeight(60)
@@ -270,6 +282,10 @@ class TimelineWidget(QWidget):
         self.current_time = clamp(float(value), 0.0, self.total_duration)
         self.update()
 
+    def set_experiment_start(self, seconds):
+        self.experiment_start = float(seconds)
+        self.update()
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton and self.width() > 0:
             fraction = clamp(event.x() / self.width(), 0.0, 1.0)
@@ -289,6 +305,10 @@ class TimelineWidget(QWidget):
             phase = item.get('phase', 'Default Phase')
             colour = self.phase_colors.get(phase, QColor('#ffffff'))
             painter.fillRect(int(x1), y, max(1, int(x2 - x1)), h, colour)
+        start_x = int((self.experiment_start / self.total_duration) * rect.width())
+        painter.setPen(QPen(QColor('#72e3a1'), 2))
+        painter.drawLine(start_x, 0, start_x, rect.height())
+        painter.drawText(start_x + 4, 12, '0')
         x = int((self.current_time / self.total_duration) * rect.width())
         pen = QPen(QColor('#ffffff'))
         pen.setWidth(2)
@@ -565,6 +585,12 @@ class TutorialDialog(QDialog):
         <h3>1. Load a video</h3><p>Use <b>File → Load Video</b> or drag a supported video into the window.</p>
         <h3>2. Assign behaviours</h3><p>Click <b>Assign Keys</b>, create each behaviour and press the key combination you want to use.</p>
         <h3>3. Play and score</h3><p>Press <b>Space</b> to play. Hold a behaviour key while that behaviour occurs and release it when the bout ends. If the video reaches its end while a key is still held, the bout is automatically closed at the exact video duration.</p>
+        <h3>Experiment start</h3><p>Pause where the mouse enters the cage and click
+        <b>Set current frame as start</b>. Experiment time and exported event times
+        are measured from that frame. Video navigation still uses the original video.
+        Times before the selected start are negative. Existing event durations do not change.
+        Save the scoring CSV to retain this setting; load the same video and CSV to resume.
+        Older CSV files use the original video start as zero.</p>
         <h3>4. Phases</h3><p>Press <b>P</b> or use <b>Start New Phase</b> to label a new phase.</p>
         <h3>5. Sessions</h3><p>Use <b>New Session</b> for another scoring pass. You can start fresh or copy the current pass.</p>
         <h3>6. Correct mistakes</h3><p>Use <b>Ctrl/Command+Z</b> to undo and <b>Ctrl/Command+Y</b> to redo.</p>
@@ -615,6 +641,7 @@ class BehaviourScoringApp(QMainWindow):
         self.fps = 0.0
         self.total_frames = 0
         self.total_duration = 0.0
+        self.experiment_start = 0.0
         self.video_thread = None
         self.playback_speed = 1.0
         self.last_video_image = None
@@ -696,6 +723,23 @@ class BehaviourScoringApp(QMainWindow):
         controls.addWidget(self.speed_combo)
         controls.addStretch()
         left.addLayout(controls)
+        experiment_group = QGroupBox()
+        experiment_layout = QVBoxLayout(experiment_group)
+        self.experiment_start_label = QLabel()
+        experiment_layout.addWidget(self.experiment_start_label)
+        experiment_buttons = QHBoxLayout()
+        self.set_start_button = QPushButton('Set current frame as start')
+        self.set_start_button.setToolTip('Pause at the frame where the mouse enters the cage, then click here.')
+        self.set_start_button.clicked.connect(self.set_experiment_start)
+        experiment_buttons.addWidget(self.set_start_button)
+        self.go_start_button = QPushButton('Go to experiment start')
+        self.go_start_button.clicked.connect(self.go_to_experiment_start)
+        experiment_buttons.addWidget(self.go_start_button)
+        self.reset_start_button = QPushButton('Reset to video start')
+        self.reset_start_button.clicked.connect(self.reset_experiment_start)
+        experiment_buttons.addWidget(self.reset_start_button)
+        experiment_layout.addLayout(experiment_buttons)
+        left.addWidget(experiment_group)
         session_group = QGroupBox('Session')
         session_layout = QVBoxLayout(session_group)
         self.session_combo = QComboBox()
@@ -773,6 +817,7 @@ class BehaviourScoringApp(QMainWindow):
             'phase_colors': {'Default Phase': '#ffffff'},
             'annotations': [],
             'video_time': 0.0,
+            'experiment_start': self.experiment_start,
         }
 
     def snapshot_current_session(self):
@@ -789,10 +834,13 @@ class BehaviourScoringApp(QMainWindow):
             'phase_colors': {name: colour.name() for name, colour in self.phase_colors.items()},
             'annotations': deepcopy(self.annotations),
             'video_time': self.current_video_time(),
+            'experiment_start': self.experiment_start,
         })
 
     def restore_session(self, session):
         self._clear_active_bouts()
+        self.experiment_start = float(session.get('experiment_start', 0.0))
+        self.update_experiment_display()
         self.behaviour_events = deepcopy(session.get('behaviour_events', []))
         self.time_spent = dict(session.get('time_spent', {}))
         self.frequency_counts = dict(session.get('frequency_counts', {}))
@@ -856,6 +904,7 @@ class BehaviourScoringApp(QMainWindow):
 
     def reset_scoring_for_new_video(self):
         self._clear_active_bouts()
+        self.experiment_start = 0.0
         self.sessions = [self.empty_session('Session 1')]
         self.active_session_index = 0
         self.session_counter = 1
@@ -911,7 +960,44 @@ class BehaviourScoringApp(QMainWindow):
             self.position_slider.setValue(frame_index)
             self.position_slider.blockSignals(False)
         self.timeline.set_current_time(current)
-        self.time_label.setText(f'{format_time(current)} / {format_time(self.total_duration)}')
+        self.update_experiment_display(current)
+
+    def update_experiment_display(self, current=None):
+        if current is None:
+            current = self.current_video_time()
+        self.time_label.setText(
+            f'{format_experiment_time(current - self.experiment_start)}'
+            f' / {format_experiment_time(self.total_duration - self.experiment_start)}'
+        )
+        self.experiment_start_label.setText(
+            f'Experiment starts at: {format_experiment_time(self.experiment_start)}'
+        )
+        self.timeline.set_experiment_start(self.experiment_start)
+        for button in (self.set_start_button, self.go_start_button, self.reset_start_button):
+            button.setEnabled(self.video_thread is not None)
+
+    def set_experiment_start(self):
+        if not self.video_thread:
+            return
+        self.pause_video()
+        self.experiment_start = self.position_slider.value() / self.fps
+        self.update_experiment_display()
+        self.snapshot_current_session()
+        self.history_panel.add_action(
+            f'Experiment zero set at video {format_experiment_time(self.experiment_start)}'
+        )
+
+    def reset_experiment_start(self):
+        if not self.video_thread:
+            return
+        self.pause_video()
+        self.experiment_start = 0.0
+        self.update_experiment_display()
+        self.snapshot_current_session()
+        self.history_panel.add_action('Experiment zero reset to video start')
+
+    def go_to_experiment_start(self):
+        self.seek_to_time(self.experiment_start, resume=False)
 
     def render_video_image(self):
         if self.last_video_image is None:
@@ -963,7 +1049,7 @@ class BehaviourScoringApp(QMainWindow):
         self.play_button.setText('Play')
         self.live_panel.set_status(False)
         self.timeline.set_current_time(self.total_duration)
-        self.time_label.setText(f'{format_time(self.total_duration)} / {format_time(self.total_duration)}')
+        self.update_experiment_display(self.total_duration)
         if self.total_frames:
             self.position_slider.setValue(self.total_frames - 1)
         self.history_panel.add_action('Video reached the end')
@@ -1186,14 +1272,17 @@ class BehaviourScoringApp(QMainWindow):
     def write_csv(self, path):
         with open(path, 'w', newline='', encoding='utf-8-sig') as handle:
             writer = csv.writer(handle)
-            writer.writerow(['Phase', 'Behaviour', 'Start Time', 'End Time', 'Duration (s)'])
+            writer.writerow(['Phase', 'Behaviour', 'Start Time', 'End Time', 'Duration (s)', 'Experiment Start (video s)'])
+            if not self.behaviour_events:
+                writer.writerow(['', '', '', '', '', repr(self.experiment_start)])
             for event in self.behaviour_events:
                 writer.writerow([
                     event.get('phase', 'Default Phase'),
                     event.get('behaviour', ''),
-                    format_time(event.get('start_time', 0.0)),
-                    format_time(event.get('end_time', 0.0)),
+                    format_experiment_time(event.get('start_time', 0.0) - self.experiment_start),
+                    format_experiment_time(event.get('end_time', 0.0) - self.experiment_start),
                     f"{float(event.get('duration', 0.0)):.3f}",
+                    repr(self.experiment_start),
                 ])
 
     def load_scoring_csv(self):
@@ -1202,10 +1291,18 @@ class BehaviourScoringApp(QMainWindow):
         if not path:
             return
         loaded = []
+        experiment_start = None
         try:
             with open(path, 'r', newline='', encoding='utf-8-sig') as handle:
                 reader = csv.DictReader(handle)
                 for row in reader:
+                    raw_zero = row.get('Experiment Start (video s)')
+                    row_zero = float(raw_zero) if raw_zero not in (None, '') else 0.0
+                    if not np.isfinite(row_zero) or row_zero < 0:
+                        raise ValueError('Invalid experiment start in CSV.')
+                    if experiment_start is not None and abs(row_zero - experiment_start) > 1e-9:
+                        raise ValueError('CSV contains different experiment starts.')
+                    experiment_start = row_zero
                     behaviour = (row.get('Behaviour') or row.get('behaviour') or '').strip()
                     if not behaviour:
                         continue
@@ -1217,14 +1314,16 @@ class BehaviourScoringApp(QMainWindow):
                     loaded.append({
                         'phase': phase,
                         'behaviour': behaviour,
-                        'start_time': float(start),
-                        'end_time': float(end),
+                        'start_time': float(start) + row_zero,
+                        'end_time': float(end) + row_zero,
                         'duration': max(0.0, float(duration)),
                     })
         except Exception as exc:
             QMessageBox.warning(self, 'Load Error', f'Could not load the CSV:\n{exc}')
             return
         self._clear_active_bouts()
+        self.experiment_start = experiment_start or 0.0
+        self.update_experiment_display()
         self.behaviour_events = loaded
         self.undo_stack = []
         self.redo_stack = []
@@ -1259,11 +1358,12 @@ class BehaviourScoringApp(QMainWindow):
             rows.append({
                 'Phase': event.get('phase', 'Default Phase'),
                 'Behaviour': event.get('behaviour', ''),
-                'Start Time': format_time(event.get('start_time', 0.0)),
-                'End Time': format_time(event.get('end_time', 0.0)),
+                'Start Time': format_experiment_time(event.get('start_time', 0.0) - self.experiment_start),
+                'End Time': format_experiment_time(event.get('end_time', 0.0) - self.experiment_start),
                 'Duration (s)': round(float(event.get('duration', 0.0)), 3),
+                'Experiment Start (video s)': self.experiment_start,
             })
-        detailed = pd.DataFrame(rows, columns=['Phase', 'Behaviour', 'Start Time', 'End Time', 'Duration (s)'])
+        detailed = pd.DataFrame(rows, columns=['Phase', 'Behaviour', 'Start Time', 'End Time', 'Duration (s)', 'Experiment Start (video s)'])
         behaviours = list(dict.fromkeys(list(self.scoring_keys.keys()) + [event.get('behaviour', '') for event in self.behaviour_events if event.get('behaviour')]))
         summary = pd.DataFrame([
             {
@@ -1287,7 +1387,7 @@ class BehaviourScoringApp(QMainWindow):
         QMessageBox.warning(self, 'Export Error', f'Could not export Excel:\n{last_error}')
 
     def autosave_session(self):
-        if not self.behaviour_events:
+        if not self.behaviour_events and not self.experiment_start:
             return
         try:
             directory = os.path.dirname(self.video_path) if self.video_path else os.getcwd()

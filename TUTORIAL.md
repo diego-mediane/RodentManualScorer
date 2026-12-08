@@ -11,7 +11,7 @@ The example used here scores a rodent video for three behaviours: **Grooming**, 
 ## Overview of the workflow
 
 ```
-Load video → Assign keys → Play & score → Save results
+Load video → Set experiment start → Assign keys → Play & score → Save results
 ```
 
 Loading or reloading a video starts a clean Session 1. Saved key assignments are kept, but scored events from the previous video are not carried across.
@@ -55,6 +55,21 @@ Once loaded, the timeline bar and timestamp display will update to show the vide
 > **If a dialog asks you to enter FPS manually:** your video file does not store its frame rate. Enter the correct value (commonly `25` for PAL recordings or `30` for NTSC). You can check this by right-clicking your video file → Properties (Windows) or Get Info (Mac).
 
 ---
+
+## Setting experiment time zero
+
+The recording may start before the mouse enters the cage. To measure time from the actual start of the experiment:
+
+1. Load the video and locate the frame where the mouse is placed in the cage. Lower playback speed if needed, then pause.
+2. Click **Set current frame as start** below the playback controls.
+3. The clock now reads `00:00:00.000` and shows elapsed / total experiment time. A green zero marker appears on the timeline.
+4. Score behaviours as usual. CSV and Excel event start/end times use experiment time; durations stay unchanged.
+5. Save the scoring CSV. It includes **Experiment Start (video s)**, the original video position of experiment zero. Even a CSV with no scored events preserves this setting.
+6. To resume, load the same original video, then use **File → Load Scoring CSV**. The setting and the events' positions on the original video are restored.
+
+For example, if experiment zero is video second 12, an event at video seconds 17–20 is exported as experiment seconds 5–8, lasting 3 seconds.
+
+**Go to experiment start** returns to the marked frame. **Reset to video start** makes the original first frame zero again. Changing zero updates displayed/exported times without changing event durations. Times before experiment zero are negative; these events are retained. New sessions inherit the selected zero; switching sessions restores each session's setting. Loading another video resets zero. Older CSV files without the new column use the original video start as zero. Excel contains **Summary** and **Detailed_Events** sheets; continue scoring from CSV, not Excel.
 
 ## Part 3 — Assigning keys to behaviours
 
